@@ -10,19 +10,60 @@ const DB_DRIVER =
   process.env.DB_DRIVER ||
   (!process.env.DATABASE_URL && process.env.FIREBASE_SERVICE_ACCOUNT_JSON ? 'firestore' : 'postgres');
 
+// Query-string keys through which a connection string sets TLS. pg parses the URL
+// and lets those values OVERRIDE the `ssl` object passed to the Pool (for example
+// `sslmode=require` becomes `ssl: {}`), which would silently drop the CA below.
+const URL_SSL_KEYS = new Set(['ssl', 'sslmode', 'sslcert', 'sslkey', 'sslrootcert', 'sslnegotiation', 'uselibpqcompat']);
+
+function stripSslParams(connectionString) {
+  // Split after the last "@" so a "?" inside the password is never treated as the query.
+  const q = connectionString.indexOf('?', connectionString.lastIndexOf('@') + 1);
+  if (q === -1) return connectionString;
+  const kept = connectionString
+    .slice(q + 1)
+    .split('&')
+    .filter((pair) => {
+      if (!pair) return false;
+      let key = pair.split('=')[0];
+      try { key = decodeURIComponent(key); } catch { /* keep the raw key */ }
+      return !URL_SSL_KEYS.has(key.toLowerCase());
+    });
+  return connectionString.slice(0, q) + (kept.length ? `?${kept.join('&')}` : '');
+}
+
+// TLS for hosted Postgres. Supabase's pooler presents a certificate signed by
+// Supabase's own CA, which is not in Node's default trust store, so verification
+// needs that CA supplied via PG_CA_CERT (PEM text; literal "\n" sequences are
+// accepted so it fits in a one-line env var). Without it the connection stays
+// encrypted but the server certificate is NOT verified, which is open to
+// man-in-the-middle on the network path; a warning is logged once at startup.
+function sslConfig(isLocal) {
+  if (isLocal) return false;
+  const ca = (process.env.PG_CA_CERT || '').replace(/\\n/g, '\n').trim();
+  if (ca) return { rejectUnauthorized: true, ca };
+  console.warn(
+    '[db] PG_CA_CERT is not set: Postgres TLS is encrypted but the server certificate is not verified. ' +
+      'Set PG_CA_CERT to your database CA certificate (see .env.example) to turn verification on.'
+  );
+  return { rejectUnauthorized: false };
+}
+
 let pool;
 function getPool() {
   if (!pool) {
-    const connectionString = process.env.DATABASE_URL;
+    let connectionString = process.env.DATABASE_URL;
     if (!connectionString) {
       throw new Error('DATABASE_URL is not set. See .env.example / README for setup steps.');
     }
 
     const isLocal = /@(localhost|127\.0\.0\.1|\[::1\])(:\d+)?\//.test(connectionString);
+    const ssl = sslConfig(isLocal);
+    // Only when verifying: keep any sslmode=... in DATABASE_URL from replacing the CA config.
+    if (ssl && ssl.rejectUnauthorized) connectionString = stripSslParams(connectionString);
 
     pool = new Pool({
       connectionString,
-      ssl: isLocal ? false : { rejectUnauthorized: false },
+      ssl,
       max: Number(process.env.PG_POOL_MAX || 5),
       idleTimeoutMillis: 30_000,
       connectionTimeoutMillis: 10_000,
